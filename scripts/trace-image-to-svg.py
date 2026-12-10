@@ -164,6 +164,289 @@ def rings_to_path(rings: list[list[FloatPoint]]) -> str:
     return "".join(parts)
 
 
+def rings_to_smooth_path(rings: list[list[FloatPoint]], scale: float) -> str:
+    """Join edge midpoints with quadratic curves so traced pixel steps read as brush strokes."""
+    parts: list[str] = []
+    for ring in rings:
+        # One decimal is under half a device pixel at the profile's display size.
+        points = [(round(x / scale, 1), round(y / scale, 1)) for x, y in ring]
+        mids = [
+            (round((x1 + x2) / 2, 1), round((y1 + y2) / 2, 1))
+            for (x1, y1), (x2, y2) in zip(points, points[1:] + points[:1])
+        ]
+        start_x, start_y = mids[-1]
+        curves = "".join(
+            f"Q{format_number(x)} {format_number(y)} {format_number(mx)} {format_number(my)}"
+            for (x, y), (mx, my) in zip(points, mids)
+        )
+        parts.append(f"M{format_number(start_x)} {format_number(start_y)}{curves}Z")
+    return "".join(parts)
+
+
+def segment_distance(point: np.ndarray, start: np.ndarray, end: np.ndarray) -> float:
+    """Distance from a color to the straight blend between two other colors."""
+    span = end - start
+    blend = np.clip((point - start) @ span / (span @ span), 0, 1)
+    return float(np.linalg.norm(point - start - blend * span))
+
+
+def make_vector_layers(
+    input_path: Path,
+    size: int,
+    crop: CropBox | None,
+    colors: int,
+    tolerance: float,
+    min_area: float,
+    tone_boost: float = 0,
+) -> tuple[list[str], int]:
+    """Trace a flat-color illustration into smooth, source-colored SVG layers."""
+    scale = 4  # trace at 4x the viewBox so thin gold lines survive
+    with Image.open(input_path) as source:
+        source = crop_source(ImageOps.exif_transpose(source).convert("RGB"), crop)
+        height = round(size * source.height / source.width)
+        traced = source.resize((size * scale, height * scale), Image.Resampling.LANCZOS)
+
+    # Over-cluster, then merge near-duplicates by population. Plain median cut
+    # spends most colors on background shades and drops the small dark eye lines.
+    indexed = traced.quantize(
+        colors=32, method=Image.Quantize.MEDIANCUT, kmeans=4, dither=Image.Dither.NONE
+    )
+    candidates = np.array(indexed.getpalette() or [], dtype=np.float32).reshape(-1, 3)
+    counts = np.bincount(np.asarray(indexed).ravel(), minlength=len(candidates))
+    palette: list[np.ndarray] = []
+    kept_counts: list[int] = []
+    for index in np.argsort(counts)[::-1]:
+        if len(palette) == colors or not counts[index]:
+            break
+        color = candidates[index]
+        if any(np.linalg.norm(color - kept) <= 40 for kept in palette):
+            continue
+        # A small cluster lying between two kept colors is only their anti-aliased
+        # border (brown fringes between gold and a dark background), not paint.
+        if any(
+            counts[index] < 0.25 * min(kept_counts[first], kept_counts[second])
+            and segment_distance(color, palette[first], palette[second]) < 20
+            for first, second in itertools.combinations(range(len(palette)), 2)
+        ):
+            continue
+        palette.append(color)
+        kept_counts.append(int(counts[index]))
+
+    # Treat every pixel as a blend of two palette colors and give it the nearer
+    # end. Nearest-single-color would turn red/cream anti-aliasing into gold specks.
+    # A median pass flattens the painted texture without blurring the cut-paper gaps.
+    pixels = np.asarray(traced.filter(ImageFilter.MedianFilter(5)), dtype=np.float32)
+    flat = pixels.reshape(-1, 3)
+    best_residual = np.full(len(flat), np.inf, dtype=np.float32)
+    labels = np.zeros(len(flat), dtype=np.intp)
+    for first, second in itertools.combinations(range(len(palette)), 2):
+        span = palette[second] - palette[first]
+        offset = flat - palette[first]
+        blend = np.clip(offset @ span / (span @ span), 0, 1)
+        residual = ((offset - blend[:, None] * span) ** 2).sum(axis=1)
+        better = residual < best_residual
+        best_residual[better] = residual[better]
+        labels[better] = np.where(blend[better] < 0.5, first, second)
+    labels = labels.reshape(pixels.shape[:2])
+    # Each pixel takes the color with the most Gaussian-weighted support around it:
+    # borders come out smooth and specks disappear, while thin lines keep their width.
+    support = np.stack(
+        [
+            np.asarray(
+                Image.fromarray((labels == index).astype(np.uint8) * 255).filter(
+                    ImageFilter.GaussianBlur(1.6)
+                )
+            )
+            for index in range(len(palette))
+        ]
+    )
+    labels = support.argmax(axis=0)
+
+    hex_colors = [
+        "#{:02x}{:02x}{:02x}".format(*(int(round(value)) for value in color))
+        for color in palette
+    ]
+    # Paint large areas first so small details land on top. The largest cluster
+    # is the paper; it stays transparent so the card's own background shows through.
+    areas = np.bincount(labels.ravel(), minlength=len(palette))
+    order = [int(index) for index in np.argsort(areas)[::-1] if areas[index]]
+    # avatar-cut-0 is the darkest ink, so a dark theme can recolor it by class.
+    luminance = {index: float(palette[index] @ (0.2126, 0.7152, 0.0722)) for index in order[1:]}
+    ranks = {index: rank for rank, index in enumerate(sorted(luminance, key=luminance.get))}
+
+    # Shading layers (gold fading into brown, cream highlights) are drawn under-
+    # and over-painted: their base color fills the whole crisp outline, and the
+    # shading is blurred on top, clipped to that outline, so it blends smoothly.
+    bases, shaded = soft_shading(labels, pixels, palette, order[0], areas)
+    # Per base color: (pixels, fill, class attribute) drawn blurred on top of it.
+    overlays: dict[int, list[tuple[np.ndarray, str, str]]] = defaultdict(list)
+    for member in order:
+        member_shading = shaded & (labels == member)
+        if member in bases and member_shading.any():
+            overlays[bases[member]].append(
+                (member_shading, hex_colors[member], f' class="avatar-cut-{ranks[member]}"')
+            )
+    if tone_boost:
+        ink_area = int((labels != order[0]).sum())
+        for index in order[1:]:
+            own = (labels == index) & ~shaded
+            if own.sum() >= 0.05 * ink_area:
+                overlays[index].extend(tone_overlays(own, pixels, palette[index], tone_boost))
+    layers: list[str] = []
+    if overlays:
+        layers.append(
+            '    <filter id="avatar-soften" x="-10%" y="-10%" width="120%" height="120%">'
+            '<feGaussianBlur stdDeviation="2"/></filter>'
+        )
+    for index in order[1:]:
+        outline = (labels == index) & ~shaded
+        for mask, _, _ in overlays[index]:
+            outline |= mask
+        rings = trace_mask(grow(outline, 1), tolerance, min_area)
+        if not rings:
+            continue
+        attributes = (
+            f'class="avatar-cut-{ranks[index]}" fill="{hex_colors[index]}" '
+            f'd="{rings_to_smooth_path(rings, scale)}" fill-rule="evenodd"'
+        )
+        if not overlays[index]:
+            layers.append(f"    <path {attributes}/>")
+            continue
+        group = f"avatar-shade-{ranks[index]}"
+        layers.append(f'    <path id="{group}" {attributes} clip-rule="evenodd"/>')
+        layers.append(f'    <clipPath id="{group}-clip"><use href="#{group}"/></clipPath>')
+        layers.append(f'    <g clip-path="url(#{group}-clip)" filter="url(#avatar-soften)">')
+        for mask, fill, css_class in overlays[index]:
+            smoothed = Image.fromarray(mask.astype(np.uint8) * 255)
+            shade = np.asarray(smoothed.filter(ImageFilter.GaussianBlur(4))) > 127
+            # Bleed past the outline (it is clipped anyway) so the blur does not
+            # leave a rim of the base color where the shading meets the paper.
+            shade |= grow(shade, 16) & ~outline
+            shade_rings = trace_mask(shade, tolerance * 2, min_area)
+            if shade_rings:
+                layers.append(
+                    f'      <path{css_class} fill="{fill}" '
+                    f'd="{rings_to_smooth_path(shade_rings, scale)}" fill-rule="evenodd"/>'
+                )
+        layers.append("    </g>")
+    return layers, height
+
+
+def tone_overlays(
+    region: np.ndarray, pixels: np.ndarray, base: np.ndarray, boost: float
+) -> list[tuple[np.ndarray, str, str]]:
+    """Darker and lighter washes that follow the source's shading inside a region.
+
+    Their colors move away from the base by `boost` times the source's own
+    difference, so faint watercolor texture stays visible after flattening.
+    """
+    luminance = pixels @ np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
+
+    def blur(values: np.ndarray) -> np.ndarray:
+        image = Image.fromarray(np.clip(values, 0, 255).round().astype(np.uint8))
+        return np.asarray(image.filter(ImageFilter.GaussianBlur(3)), dtype=np.float32)
+
+    # Average only over the region, so the bright paper does not lighten its edges.
+    local = blur(luminance * region) / np.maximum(blur(region * 255.0) / 255, 1 / 255)
+    values = local[region]
+    middle, spread = float(np.median(values)), float(values.std())
+    tones: list[tuple[np.ndarray, str, str]] = []
+    for mask in (region & (local < middle - 0.6 * spread), region & (local > middle + 0.6 * spread)):
+        if mask.sum() < 0.03 * region.sum():
+            continue
+        color = np.clip(base + boost * (pixels[mask].mean(axis=0) - base), 0, 255)
+        tones.append((mask, "#{:02x}{:02x}{:02x}".format(*(int(round(value)) for value in color)), ""))
+    return tones
+
+
+def grow(mask: np.ndarray, radius: int) -> np.ndarray:
+    """Dilate a boolean mask by a square of the given radius."""
+    box = Image.fromarray(mask.astype(np.uint8) * 255).filter(ImageFilter.BoxBlur(radius))
+    return np.asarray(box) > 0
+
+
+def connected_regions(labels: np.ndarray) -> np.ndarray:
+    """Give each 4-connected patch of one label an id: its smallest pixel index."""
+    ids = np.arange(labels.size).reshape(labels.shape)
+    same_down = labels[1:] == labels[:-1]
+    same_right = labels[:, 1:] == labels[:, :-1]
+    while True:
+        lowest = ids.copy()
+        lowest[1:] = np.where(same_down, np.minimum(lowest[1:], ids[:-1]), lowest[1:])
+        lowest[:-1] = np.where(same_down, np.minimum(lowest[:-1], ids[1:]), lowest[:-1])
+        lowest[:, 1:] = np.where(same_right, np.minimum(lowest[:, 1:], ids[:, :-1]), lowest[:, 1:])
+        lowest[:, :-1] = np.where(same_right, np.minimum(lowest[:, :-1], ids[:, 1:]), lowest[:, :-1])
+        # Pointer jumping: adopt the id the referenced pixel already reached.
+        lowest = lowest.ravel()[lowest]
+        if np.array_equal(lowest, ids):
+            return ids
+        ids = lowest
+
+
+def soft_shading(
+    labels: np.ndarray,
+    pixels: np.ndarray,
+    palette: list[np.ndarray],
+    paper: int,
+    areas: np.ndarray,
+) -> tuple[dict[int, int], np.ndarray]:
+    """Find painted shading: patches that blend gradually into a neighbor color.
+
+    A border is soft when the source changes only gradually across it. Colors
+    linked by mostly soft borders form a group whose largest color is the base.
+    A patch of another group color whose own ink borders are mostly soft is
+    shading on that base, not a cut shape; patches with hard borders (flower
+    petals next to their gold outline) stay crisp. Returns color -> base and
+    the mask of shading pixels.
+    """
+    count = len(palette)
+    colors = np.array(palette)
+    distance = np.linalg.norm(colors[:, None] - colors[None], axis=2)
+    regions = connected_regions(labels)
+    total = np.zeros((count, count))
+    soft = np.zeros((count, count))
+    region_total = np.zeros(labels.size)
+    region_soft = np.zeros(labels.size)
+    for axis in (0, 1):
+        lab = np.moveaxis(labels, axis, 0)
+        pix = np.moveaxis(pixels, axis, 0)
+        reg = np.moveaxis(regions, axis, 0)
+        # Compare the pixels one step outside each border: a hard cut jumps
+        # the full color distance there, a painted gradient only part of it.
+        first, second = lab[1:-2], lab[2:-1]
+        border = (first != second) & (first != paper) & (second != paper)
+        first, second = first[border], second[border]
+        jump = np.linalg.norm(pix[3:] - pix[:-3], axis=-1)[border]
+        gentle = jump < 0.5 * distance[first, second]
+        for one, other in ((first, second), (second, first)):
+            np.add.at(total, (one, other), 1)
+            np.add.at(soft, (one, other), gentle)
+        for side in (reg[1:-2][border], reg[2:-1][border]):
+            region_total += np.bincount(side, minlength=labels.size)
+            region_soft += np.bincount(side, weights=gentle, minlength=labels.size)
+
+    group = list(range(count))
+
+    def find(index: int) -> int:
+        while group[index] != index:
+            index = group[index]
+        return index
+
+    for one, other in zip(*np.nonzero((soft >= 100) & (soft >= 0.45 * total))):
+        group[find(int(one))] = find(int(other))
+    base = {
+        index: max(
+            (other for other in range(count) if find(other) == find(index)),
+            key=lambda other: areas[other],
+        )
+        for index in range(count)
+    }
+    bases = {index: base[index] for index in range(count) if index != paper and base[index] != index}
+    shading_regions = (region_total >= 10) & (region_soft >= 0.6 * region_total)
+    shading = shading_regions[regions] & np.isin(labels, list(bases))
+    return bases, shading
+
+
 def palette_classes(palette: list[tuple[int, int, int]]) -> dict[int, str]:
     """Map source clusters to ordered theme tones instead of fixed colors."""
     luminances: list[tuple[float, int]] = []
@@ -619,9 +902,14 @@ def render_standalone(
     size: int,
     palette: list[tuple[int, int, int]],
     mode: str,
+    height: int | None = None,
 ) -> str:
+    height = height or size
     source_colors = ", ".join(f"rgb{color}" for color in palette) or "semantic terminal palette"
-    if mode == "blocks":
+    if mode == "vector":
+        title = "MorningKay vector portrait"
+        description = "Smooth color layers traced from a local raster input; no raster image is embedded."
+    elif mode == "blocks":
         title = "MorningKay terminal block portrait"
         description = "A low-resolution SVG color-cell portrait; no raster image is embedded."
     elif not paths:
@@ -631,7 +919,7 @@ def render_standalone(
         title = "Vectorized MorningKay portrait"
         description = "A color-quantized vector portrait traced from a local raster input."
     return f'''<?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" viewBox="0 0 {size} {size}">
+<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{height}" viewBox="0 0 {size} {height}">
   <title>{title}</title>
   <desc>{description} Source clusters: {html.escape(source_colors)}.</desc>
   <style>
@@ -652,7 +940,7 @@ def render_standalone(
     .block-light {{ fill: #f5e0dc; }} .block-neutral {{ fill: #bac2de; }}
     .block-shadow {{ fill: #7f849c; }}
   </style>
-  <rect width="{size}" height="{size}" rx="18" fill="#45475a"/>
+  <rect width="{size}" height="{height}" rx="18" fill="#45475a"/>
   <g shape-rendering="{'crispEdges' if mode == 'blocks' else 'geometricPrecision'}">
 {chr(10).join(paths)}
 {chr(10).join(artwork)}
@@ -689,9 +977,10 @@ def main() -> None:
     )
     parser.add_argument(
         "--style",
-        choices=("ascii", "hybrid", "blocks"),
+        choices=("ascii", "hybrid", "blocks", "vector"),
         default="ascii",
-        help="render pure ASCII, ASCII over vector paths, or SVG color blocks (default: ascii)",
+        help="render pure ASCII, ASCII over vector paths, SVG color blocks, "
+        "or smooth source-colored vector layers (default: ascii)",
     )
     parser.add_argument(
         "--ascii-file",
@@ -723,6 +1012,13 @@ def main() -> None:
         help="gap ratio between color blocks, from 0 to 0.2 (default: 0.015)",
     )
     parser.add_argument(
+        "--tone-boost",
+        type=float,
+        default=0,
+        help="vector mode: add darker/lighter washes inside large color areas, "
+        "exaggerating the source's shading by this factor (default: 0, off)",
+    )
+    parser.add_argument(
         "--crop",
         type=parse_crop,
         help="normalized source crop as left,top,right,bottom",
@@ -749,9 +1045,10 @@ def main() -> None:
         or args.block_columns < 16
         or (args.block_rows is not None and args.block_rows < 16)
         or not 0 <= args.block_gap <= 0.2
+        or args.tone_boost < 0
     ):
         raise SystemExit(
-            "tolerance/min-area must be non-negative, size must be at least 32, "
+            "tolerance/min-area/tone-boost must be non-negative, size must be at least 32, "
             "and ASCII/block columns must be at least 16"
         )
 
@@ -766,7 +1063,19 @@ def main() -> None:
         )
     else:
         paths, palette = [], []
-    if args.style == "blocks":
+    height = args.size
+    if args.style == "vector":
+        artwork, height = make_vector_layers(
+            args.input,
+            args.size,
+            args.crop,
+            args.colors,
+            args.tolerance,
+            args.min_area,
+            args.tone_boost,
+        )
+        generated_summary = f"{sum('<path' in line for line in artwork)} smooth color layers"
+    elif args.style == "blocks":
         block_rows = args.block_rows or args.block_columns
         block_cells = make_block_cells(
             args.input,
@@ -795,14 +1104,14 @@ def main() -> None:
         artwork = render_ascii(ascii_rows, args.size)
         generated_summary = f"{len(ascii_rows)} ASCII rows"
     args.output.write_text(
-        render_standalone(paths, artwork, args.size, palette, args.style),
+        render_standalone(paths, artwork, args.size, palette, args.style, height),
         encoding="utf-8",
     )
     for svg_path in args.embed:
         embed_paths(svg_path, paths, artwork)
     print(
         f"generated {len(paths)} vector layers plus {generated_summary} "
-        f"at {args.size}x{args.size} -> {args.output}"
+        f"at {args.size}x{height} -> {args.output}"
         + (f"; embedded into {len(args.embed)} SVG(s)" if args.embed else "")
     )
 
